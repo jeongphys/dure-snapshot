@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- 두레: hub-up.sh at login and every 5 minutes, like the Linux cron lines (install.sh writes
+       it with __DURE__ and __LOGS__ filled in). The herdr server it starts runs in its own session; AbandonProcessGroup
+       also keeps launchd from killing what is left in this short job's process group. -->
+  <key>Label</key><string>local.dure.hub-up</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>__DURE__/lib/up.sh</string><string>--quiet</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>300</integer>
+  <key>AbandonProcessGroup</key><true/>
+  <key>StandardOutPath</key><string>__LOGS__/hub-up.log</string>
+  <key>StandardErrorPath</key><string>__LOGS__/hub-up.log</string>
+</dict>
+</plist>

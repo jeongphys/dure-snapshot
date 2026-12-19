@@ -1,0 +1,3 @@
+# nothing a PC writes lives in this clone (its places are under ~/.local/{opt,state,run}/dure, ~/.cache/dure, ~/.config/dure)
+*.bak-*
+__pycache__/

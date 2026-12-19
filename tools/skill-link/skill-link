@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""skill-link — 두레의 스킬을 이 PC의 Claude Code·Codex 스킬 폴더에 link한다.
+
+  skill-link            지금 상태만 보인다 (바꾸지 않음)
+  skill-link --apply    없는 link를 만들고, 다른 원본을 가리키는 link를 고치고, 사라진 스킬을 가리키는 link를 지운다
+  skill-link map [--scope S] [--dept DEPT] [--full]    같은 두 원본에서 범위와 부서별로 스킬을 보인다
+
+- 시스템 스킬은 dure 저장소의 skills/, 사용자 스킬은 볼트 _dure/personal/<부서>/skills/에서 찾는다.
+  같은 이름의 사용자 스킬은 SKILL.md가 있는 부서 폴더를 우선한다.
+  같은 이름이 두 곳에 있으면 시스템 스킬을 걸고 "겹침"으로 알린다(볼트 사본을 지울 것, 종료 1).
+- 대상: ~/.claude/skills/<이름>, ~/.codex/skills/<이름> (폴더가 없으면 만든다)
+- 이 도구가 만든 link(두 원본을 가리키는 symlink)만 다룬다. 같은 이름의 다른 파일·폴더·link가
+  있으면 건드리지 않고 "충돌"로 알린다.
+- 볼트 위치: $VAULT, 없으면 $DURE_VAULT(dure 명령이 넘긴다), 없으면 ~/.config/dure/vault에 적힌 경로(dure init). 셋 다 없으면 link는 멈추고 map은 시스템 스킬만 보인다. 저장소: $DURE_HOME, 없으면 이 파일에서 두 단계 위.
+Python 3.6+, 표준 라이브러리만 (Linux·macOS).
+"""
+import argparse, json, os, re, stat, sys, unicodedata
+
+REPO = os.environ.get("DURE_HOME") or os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+SYSTEM = os.path.join(REPO, "skills")
+TARGETS = [os.path.expanduser("~/.claude/skills"), os.path.expanduser("~/.codex/skills")]
+
+
+def find_vault(required=True):
+    """볼트 자리: $VAULT → $DURE_VAULT(dure 명령이 넘긴다) → ~/.config/dure/vault(dure init과 install이 쓰는 경로 한 줄)."""
+    path = os.environ.get("VAULT") or os.environ.get("DURE_VAULT")
+    if not path:
+        try:
+            with open(os.path.expanduser("~/.config/dure/vault"), encoding="utf-8") as f:
+                path = f.readline().strip()
+        except OSError:
+            path = ""
+    path = os.path.expanduser(path) if path else ""
+    if not required:
+        return path
+    if not path:
+        sys.exit("볼트 자리를 모릅니다: $VAULT·$DURE_VAULT가 없고 ~/.config/dure/vault도 없습니다. dure init으로 적으세요.")
+    if not os.path.isdir(path):
+        sys.exit("볼트 자리 %s가 없습니다($VAULT·$DURE_VAULT나 ~/.config/dure/vault). dure init으로 고치세요." % path)
+    return path
+
+
+def ours(link, vault):
+    """이름이 같은 스킬로 건 절대 경로만 다룬다. 옮겨서 사라진 부서도 포함한다."""
+    src = os.readlink(link)
+    root, name = os.path.split(src)
+    if name != os.path.basename(link) or os.path.normpath(src) != src:
+        return False
+    if root in (SYSTEM, os.path.join(vault, "_dure", "skills")):
+        return True
+    dept, folder = os.path.split(root)
+    return folder == "skills" and os.path.dirname(dept) == os.path.join(vault, "_dure", "personal")
+
+
+def vault_folders(vault, problems=None):
+    """부서별 원본만 찾는다."""
+    personal = os.path.join(vault, "_dure", "personal")
+    roots = []
+    try:
+        for dept in sorted(os.listdir(personal), key=lambda s: unicodedata.normalize("NFC", s)):
+            if dept.startswith((".", "_")):
+                continue
+            folder = os.path.join(personal, dept, "skills")
+            if os.path.isdir(folder):
+                roots.append(folder)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        if problems is None:
+            raise
+        problems.append(f"{personal} · {e.strerror}")
+    return [root for root in roots if not archived(vault, root)]
+
+
+def archived(vault, path):
+    return os.path.relpath(os.path.realpath(path), os.path.realpath(vault)).split(os.sep)[0] == 'archive'
+
+
+def skills_in(folder, problems=None, vault=None):
+    """지도에서는 읽지 못한 폴더도 알린다. link는 전처럼 SKILL.md가 있는 폴더만 본다."""
+    out = {}
+    if vault and archived(vault, folder):
+        return out
+    if not folder or (problems is None and not os.path.isdir(folder)):
+        return out
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError as e:
+        if problems is None:
+            raise
+        problems.append(f"{folder} · {e.strerror}")
+        return out
+    for name in names:
+        if name.startswith((".", "_")):
+            continue
+        path = os.path.join(folder, name)
+        if vault and any(archived(vault, p) for p in (path, os.path.join(path, 'SKILL.md'), os.path.join(path, 'dure.yml'))):
+            continue
+        try:
+            if not stat.S_ISDIR(os.stat(path).st_mode):
+                continue
+            if stat.S_ISREG(os.stat(os.path.join(path, "SKILL.md")).st_mode):
+                out[name] = path
+            elif problems is not None:
+                problems.append(f"{path} · SKILL.md가 파일이 아님")
+        except OSError as e:
+            if problems is not None:
+                problems.append(f"{e.filename} · {e.strerror}")
+    return out
+
+
+def all_skills(vault, problems=None):
+    """같은 이름이면 시스템, 부서 순으로 고른다."""
+    system = skills_in(SYSTEM, problems)
+    user = {}
+    if vault:
+        for folder in vault_folders(vault, problems):
+            for name, path in skills_in(folder, problems, vault).items():
+                user.setdefault(name, path)
+    both = {name: user[name] for name in sorted(system.keys() & user.keys())}
+    out = dict(user)
+    out.update(system)
+    return out, system, both
+
+
+def agent_moves(vault, skills):
+    """옛 스킬 아래 파일을 가리키는 끊긴 Claude agent link만 옮긴다."""
+    base = os.path.expanduser("~/.claude/agents")
+    if not os.path.isdir(base):
+        return
+    legacy = os.path.join(vault, "_dure", "skills") + os.sep
+    for name in sorted(os.listdir(base)):
+        dst = os.path.join(base, name)
+        if not os.path.islink(dst) or os.path.exists(dst):
+            continue
+        old = os.readlink(dst)
+        if not old.startswith(legacy) or os.path.normpath(old) != old:
+            continue
+        parts = old[len(legacy):].split(os.sep)
+        if len(parts) != 3 or parts[1] != "agents" or parts[2] != name:
+            continue
+        if parts[0] in skills:
+            src = os.path.join(skills[parts[0]], *parts[1:])
+            if os.path.isfile(src):
+                yield dst, src
+
+
+def missing_links(vault):
+    """설치가 새 link, 옛 link 정리와 Claude agent 이동을 모두 검출한다."""
+    skills, _, _ = all_skills(vault)
+    for base in TARGETS:
+        for name, src in skills.items():
+            dst = os.path.join(base, name)
+            if not os.path.islink(dst) or os.path.realpath(dst) != os.path.realpath(src):
+                yield dst
+        if os.path.isdir(base):
+            for name in sorted(os.listdir(base)):
+                dst = os.path.join(base, name)
+                if name not in skills and os.path.islink(dst) and ours(dst, vault):
+                    yield dst
+    for dst, _ in agent_moves(vault, skills):
+        yield dst
+
+
+SCOPES = ("공용", "부서")
+NO_OWNER = "주인 없음"
+NO_DEPT = "부서를 아직 정하지 않음"
+PREVIEW_LENGTH = 100
+
+
+def scalar(value):
+    """두 파일에서 쓰는 한 줄 문자열. 따옴표 안의 따옴표도 풀어 준다."""
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1]:
+        if value[0] == "'":
+            return value[1:-1].replace("''", "'")
+        if value[0] == '"':
+            return json.loads(value)
+    return value
+
+
+def skill_text(path):
+    """SKILL.md 첫머리의 name, description만 읽는다. >와 |의 여러 줄은 지도에서 한 줄로 잇는다."""
+    with open(path, encoding="utf-8-sig") as f:
+        if f.readline().rstrip() != "---":
+            raise ValueError("frontmatter 시작 줄 없음")
+        fields = {}
+        key = None
+        for line in f:
+            if line.rstrip() == "---":
+                break
+            if line[:1].isspace():
+                if key:
+                    fields[key].append(line.strip())
+                continue
+            name, sep, value = line.partition(":")
+            key = name if sep and name in ("name", "description") else None
+            if key:
+                fields[key] = [value.strip()]
+        else:
+            raise ValueError("frontmatter 끝 줄 없음")
+    for key in ("name", "description"):
+        lines = fields.get(key, [""])
+        if re.fullmatch(r"[>|][+-]?", lines[0]):
+            text = " ".join(lines[1:])
+        else:
+            text = scalar(" ".join(lines))
+        fields[key] = " ".join(text.split())
+        if not fields[key]:
+            raise ValueError(f"{key} 없음")
+    return fields["name"], fields["description"]
+
+
+def skill_info(path):
+    """dure.yml은 들여쓰기 없이 한 줄에 키와 값 하나씩이다. source는 들여온 스킬에만 있다."""
+    info = {}
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            raise ValueError("일반 파일이 아님")
+        with open(path, encoding="utf-8-sig") as f:
+            for number, line in enumerate(f, 1):
+                if not line.strip():
+                    continue
+                key, sep, value = line.partition(":")
+                if not sep or key not in ("title", "scope", "dept", "source") or key in info:
+                    raise ValueError(f"{number}번째 줄의 키 확인 필요")
+                info[key] = " ".join(scalar(value).split())
+    except FileNotFoundError:
+        if os.path.islink(path):
+            raise
+        return {}
+    scope = info.get("scope")
+    info["scope"] = scope
+    if info["scope"] not in SCOPES:
+        raise ValueError("scope는 공용 또는 부서여야 함")
+    if not info.get("title"):
+        raise ValueError("title 없음")
+    return info
+
+
+def skill_catalog(vault):
+    """지도와 에이전트 시작 안내가 같은 원본에서 읽는 이름, 설명, 범위와 부서."""
+    problems = [] if vault else ["볼트 위치 없음 · dure init으로 등록 필요"]
+    skills, _, both = all_skills(vault, problems)
+    entries = []
+    for path in skills.values():
+        try:
+            name, text = skill_text(os.path.join(path, "SKILL.md"))
+        except (OSError, ValueError) as e:
+            problems.append(f"{path}/SKILL.md · {e.strerror if isinstance(e, OSError) else e}")
+            continue
+        try:
+            info = skill_info(os.path.join(path, "dure.yml"))
+        except (OSError, ValueError) as e:
+            problems.append(f"{path}/dure.yml · {e.strerror if isinstance(e, OSError) else e}")
+            info = {}
+        entries.append((name, text, info))
+    return entries, both, problems
+
+
+def skill_map(argv):
+    parser = argparse.ArgumentParser(prog="dure skills map", description="이 PC의 스킬을 범위와 부서별로 보입니다.")
+    parser.add_argument("--scope", metavar="S", help="공용, 부서, 주인 없음 중 한 범위만 보기")
+    parser.add_argument("--dept", metavar="DEPT", help="지정한 부서의 스킬만 보기")
+    parser.add_argument("--full", action="store_true", help="설명 전체와 출처 보기 (기본은 앞 100자 안팎)")
+    args = parser.parse_args(argv)
+    requested = args.scope
+    if requested is not None and requested not in SCOPES + (NO_OWNER,):
+        parser.error("--scope는 공용, 부서, 주인 없음 중 하나입니다.")
+    entries, both, problems = skill_catalog(find_vault(required=False))
+    groups = {}
+    for name, text, info in entries:
+        scope, dept = info.get("scope", NO_OWNER), info.get("dept", "")
+        if (requested and requested != scope) or (args.dept is not None and args.dept != dept):
+            continue
+        if not args.full and len(text) > PREVIEW_LENGTH:
+            end = text.rfind(" ", 0, PREVIEW_LENGTH + 1)
+            text = text[:end if end > 0 else PREVIEW_LENGTH] + "…"
+        parts = (name, info.get("title"), text, info.get("source") if args.full else None)
+        group = dept if scope == "부서" else ""
+        groups.setdefault(scope, {}).setdefault(group, []).append(" · ".join(filter(None, parts)))
+
+    for scope in SCOPES + (NO_OWNER,):
+        if scope not in groups:
+            continue
+        print(scope)
+        for dept in sorted(groups[scope], key=lambda t: (not t, t)):
+            if scope == "부서":
+                print("  " + (dept or NO_DEPT))
+            for row in sorted(groups[scope][dept]):
+                print(("    " if scope == "부서" else "  ") + row)
+    if not groups:
+        print("조건에 맞는 스킬 없음")
+    for name in both:
+        print(f"겹침 · {name} · 시스템 스킬을 표시함")
+    for problem in problems:
+        print(f"읽지 못함 · {problem}")
+    return 0
+
+
+def main(argv):
+    if argv[:1] == ["map"]:
+        return skill_map(argv[1:])
+    if "-h" in argv or "--help" in argv:
+        print(__doc__)
+        return 0
+    vault = find_vault()
+    apply = "--apply" in argv
+    skills, system, both = all_skills(vault)
+    print("스킬 %d개(시스템 %d: %s · 볼트 %d): %s" % (len(skills), len(system), ", ".join(system) or "없음",
+                                               len(skills) - len(system), ", ".join(n for n in skills if n not in system) or "없음"))
+    problems = 0
+    for name, path in both.items():
+        print("겹침  %s: 시스템 스킬(%s)을 건다. 볼트 사본 %s는 지울 것" % (name, SYSTEM, path))
+        problems += 1
+    for base in TARGETS:
+        if not os.path.isdir(base):
+            if apply:
+                os.makedirs(base, exist_ok=True)
+                print("만듦  %s/" % base)
+            else:
+                print("없음  %s/ (--apply면 만든다)" % base)
+        for name, src in skills.items():
+            dst = os.path.join(base, name)
+            if os.path.islink(dst):
+                if os.path.realpath(dst) == os.path.realpath(src):
+                    print("ok    %s" % dst)
+                elif ours(dst, vault):
+                    if apply:
+                        os.remove(dst)
+                        os.symlink(src, dst)
+                        print("고침  %s → %s (옛 자리 link)" % (dst, src))
+                    else:
+                        print("옛자리 %s → %s (--apply면 새 자리로 고친다)" % (dst, os.readlink(dst)))
+                else:
+                    print("충돌  %s → %s (다른 곳을 가리킴, 그대로 둠)" % (dst, os.readlink(dst)))
+                    problems += 1
+            elif os.path.exists(dst):
+                print("충돌  %s (link가 아닌 파일·폴더, 그대로 둠)" % dst)
+                problems += 1
+            elif apply:
+                os.symlink(src, dst)
+                print("link  %s → %s" % (dst, src))
+            else:
+                print("빠짐  %s (--apply면 link)" % dst)
+        if os.path.isdir(base):
+            for name in sorted(os.listdir(base)):
+                dst = os.path.join(base, name)
+                if os.path.islink(dst) and ours(dst, vault) and name not in skills:
+                    if apply:
+                        os.remove(dst)
+                        print("지움  %s (사라진 스킬)" % dst)
+                    else:
+                        print("낡음  %s (없는 스킬, --apply면 지운다)" % dst)
+    for dst, src in agent_moves(vault, skills):
+        if apply:
+            os.remove(dst)
+            os.symlink(src, dst)
+            print("고침  %s → %s (Claude agent)" % (dst, src))
+        else:
+            print("옛자리 %s → %s (--apply면 Claude agent를 고친다)" % (dst, src))
+    if problems:
+        print("충돌 %d개: 손으로 확인한다" % problems)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,5 @@
+#!/bin/sh
+# ~/.local/bin/tailscale on a Mac with the Tailscale app (ops/install.sh copies it there): the app's own CLI,
+# which matches the daemon the app runs. ovis.sh puts ~/.local/bin ahead of /opt/homebrew/bin, where a
+# Homebrew tailscale can be an older client of it, and hwui runs the first tailscale on its PATH (server/tailscale.ts).
+exec /Applications/Tailscale.app/Contents/MacOS/Tailscale "$@"

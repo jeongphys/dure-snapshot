@@ -1,0 +1,97 @@
+#!/bin/bash
+# init - the first PC of a new 두레: `dure init <pc> <vault> [--clone <url>]` shows what it would do, `--apply` does it
+# The repository holds no one's own
+# values: this PC's name and where its vault is go to ~/.config/dure/{pc,vault}, and the PC's note (role hub) to the
+# vault's _dure/personal/pcs/<pc>.md, from templates/pc.md. install.sh then makes the rest from them. Other PCs come in by
+# `dure pc add` from this one. Safe to run again: each step looks first; a PC that has another name is not renamed.
+set -uo pipefail
+umask 077
+DURE_HOME="${DURE_HOME:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)}"
+pc=${1:-}; vault=${2:-}; shift 2 2>/dev/null || true
+MODE=diff; clone=""; project=""; options=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --apply) MODE=apply ;;
+    --clone|--project|--code|--lead|--kind|--title)
+      [ -n "${2:-}" ] || { echo "dure init: $1 값이 없습니다" >&2; exit 2; }
+      case "$1" in --clone) clone=$2 ;; --project) project=$2 ;; *) options+=("$1" "$2") ;; esac
+      shift ;;
+    *) echo "dure init: unknown option $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+usage() { echo "usage: dure init PC VAULT [--clone URL] [--project GROUP/NAME --code XY --lead X0 --kind claude|codex] [--apply]" >&2; exit 2; }
+[ -n "$project" ] || [ "${#options[@]}" = 0 ] || usage
+printf '%s' "$pc" | grep -qE '^[a-z0-9][a-z0-9-]{0,63}$' || usage
+case "$vault" in /*) ;; "~/"*) vault="$HOME/${vault#\~/}" ;; *) usage ;; esac
+problems=0
+say() { printf '%-8s %s\n' "$1" "$2"; }
+todo() { if [ "$MODE" = apply ]; then say apply "$1"; return 0; else say diff "$1"; return 1; fi; }
+bad() { say MISSING "$1"; problems=$((problems + 1)); }
+CONF="$HOME/.config/dure"
+
+# 1 this PC's name
+was=$(cat "$CONF/pc" 2>/dev/null || true)
+if [ "$was" = "$pc" ]; then say ok "this PC's name $pc ($CONF/pc)"
+elif [ -n "$was" ]; then bad "this PC is $was already ($CONF/pc): init does not rename a PC"
+elif todo "write this PC's name $pc to $CONF/pc"; then
+  mkdir -p "$CONF" && chmod 700 "$CONF" && printf '%s\n' "$pc" > "$CONF/pc" && chmod 600 "$CONF/pc" || bad "could not write $CONF/pc"
+fi
+
+# 2 the vault: a git clone there, or one made from --clone
+if git -C "$vault" rev-parse --is-inside-work-tree >/dev/null 2>&1; then say ok "the vault at $vault ($(git -C "$vault" remote get-url origin 2>/dev/null || echo 'no origin'))"
+elif [ -e "$vault" ]; then bad "$vault is there but is no git clone"
+elif [ -z "$clone" ]; then bad "no vault at $vault: give --clone <url> to clone it there"
+elif todo "clone $clone to $vault"; then
+  git clone -q "$clone" "$vault" || bad "could not clone $clone"
+fi
+was=$(cat "$CONF/vault" 2>/dev/null || true)
+if [ "$was" = "$vault" ]; then say ok "the vault's place ($CONF/vault)"
+elif [ -n "$was" ]; then bad "$CONF/vault says $was already: init does not move a vault"
+elif todo "write the vault's place $vault to $CONF/vault"; then
+  mkdir -p "$CONF" && chmod 700 "$CONF" && printf '%s\n' "$vault" > "$CONF/vault" && chmod 600 "$CONF/vault" || bad "could not write $CONF/vault"
+fi
+
+if [ -n "$project" ]; then
+  [ "$problems" = 0 ] || exit 1
+  [ "${#options[@]}" -gt 0 ] || usage
+  if [ "$MODE" = apply ]; then options+=(--apply); fi
+  DURE_VAULT="$vault" python3 -I "$DURE_HOME/lib/project.py" init "$project" --pc "$pc" "${options[@]}" || exit 1
+elif [ "$problems" = 0 ] && [ -d "$vault/.git" ] && ! git -C "$vault" rev-parse --verify HEAD >/dev/null 2>&1; then
+  echo "빈 볼트의 첫 프로젝트를 지정해 주세요." >&2
+  usage
+fi
+
+# 3 this PC's note in the vault (role hub: the first PC is the one the browser comes in by), from the template with what
+# this PC says of itself; install reads it at the vault's origin/main, so it is saved there
+. "$DURE_HOME/lib/pcvalues.sh"
+note_path="_dure/personal/pcs/$pc.md"
+note="$vault/$note_path"
+if [ -f "$note" ]; then say ok "its note $note_path"
+elif [ "$problems" != 0 ] && [ "$MODE" = apply ]; then
+  say skip "its note $note_path (resolve the problems above first)"
+elif [ -d "$vault/.git" ] && { [ -z "$(git -C "$vault" config user.name)" ] || [ -z "$(git -C "$vault" config user.email)" ]; }; then
+  bad "no git identity for the vault's commits: git config --global user.name '<name>'; git config --global user.email '<email>' (or the same in the vault with -C), then run this again"
+elif todo "write its note $note_path (role hub) from templates/pc.md, and save it to the vault"; then
+  case "$(uname -s)" in Darwin) os=macos; rc='~/.zshrc'; auto=launchd ;; *) os=linux; rc='~/.bashrc'; auto=cron ;; esac
+  arch=$(uname -m); [ "$arch" = arm64 ] && arch=aarch64
+  py=$(command -v python3 || true); case "$py" in /*) ;; *) py=/usr/bin/python3 ;; esac
+  mkdir -p "$(dirname "$note")"
+  sed -e "s#<agent>@<pc>#$(id -un)@$pc#" -e "s#YYYY-MM-DD#$(date +%Y-%m-%d)#" -e "s#^\# PC <name>#\# PC $pc#" \
+      -e "s#<what this PC is and its role in 두레>#두레의 첫 PC(hub)다#" \
+      -e "s#^role: member  #role: hub     #" -e "s#^os: linux  #os: $os  #" -e "s#^arch: x86_64 #arch: $arch #" \
+      -e "s#^home: /home/<user>  #home: $HOME  #" -e "s#^python: /usr/bin/python3 #python: $py #" \
+      -e "s#^shell_rc: ~/.bashrc #shell_rc: $rc #" -e "s#^autostart: cron  #autostart: $auto  #" -e "s#^ssh: <name>  #ssh: $pc  #" \
+      -e "s#^listen: unix  #listen: tailscale  #" -e "s/^#loopback_ok: true /loopback_ok: true /" \
+      "$DURE_HOME/templates/pc.md" > "$note" || bad "could not write $note"
+  if [ -f "$note" ]; then
+    VAULT="$vault" DURE_VAULT="$vault" "$DURE_HOME/tools/vault-git/vault-git" save -m "[$pc] _dure: PC note $pc (dure init)" -- "$note_path" \
+      || bad "could not save $note_path to the vault (save it, then run dure install)"
+  fi
+fi
+
+echo "done ($MODE): $problems problem(s)"
+if [ "$problems" = 0 ] && [ "$MODE" = apply ]; then
+  echo "next: look over $note_path in the vault (its 기본 section and values), then: dure install, and dure install --apply"
+fi
+[ "$problems" = 0 ]

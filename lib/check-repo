@@ -1,0 +1,56 @@
+#!/bin/bash
+# check-repo - the dure repository holds no one's own values: this user's vault folder, PC names,
+# homes and user names (from the vault's PC notes) and GitHub owners (from this PC's clones' origins) must not
+# appear in its code. Documents (.md) and comments explain, so they may name them. `dure check-repo` lists what it
+# finds and fails when there is any; nothing of the values is kept in the repository to look for them.
+set -uo pipefail
+# shellcheck disable=SC1091
+. "${DURE_HOME:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)}/lib/env.sh" >/dev/null || exit 1
+exec "$DURE_PYTHON" -I - "$DURE_HOME" "$DURE_VAULT" "$DURE_OVIS_REPO" <<'PY'
+import os, re, subprocess, sys
+home, vault, ovis = sys.argv[1:4]
+values = set()
+values.add(os.path.basename(vault.rstrip('/')))
+pcs = os.path.join(vault, '_dure/personal/pcs')
+notes = {name: os.path.join(pcs, name) for name in os.listdir(pcs) if name.endswith('.md')} if os.path.isdir(pcs) else {}
+for name, path in sorted(notes.items()):
+    values.add(name[:-3])
+    for line in open(path, encoding='utf-8', errors='replace'):
+        found = re.match(r'^(home|ssh|via):\s*"?([^"#]+)"?', line)
+        if found:
+            for part in re.split(r'[,\s]+', found.group(2).strip()):
+                if part:
+                    values.add(part)
+                    if found.group(1) == 'home':
+                        values.add(os.path.basename(part.rstrip('/')))
+for clone in (home, vault, ovis):
+    url = subprocess.run(['git', '-C', clone, 'remote', 'get-url', 'origin'], capture_output=True, text=True).stdout.strip()
+    owner = re.match(r'^(?:git@[^:]+:|ssh://[^/]+/|https://[^/]+/)([^/]+)/', url)
+    if owner:
+        values.add(owner.group(1))
+# a value of two letters or fewer (an alias like M) says nothing in code
+values = sorted(v for v in values if len(v) > 2)
+pattern = re.compile(r'(?<![A-Za-z0-9_])(' + '|'.join(re.escape(v) for v in values) + r')(?![A-Za-z0-9_])')
+files = subprocess.run(['git', '-C', home, 'ls-files'], capture_output=True, text=True).stdout.split('\n')
+hits = []
+for rel in files:
+    if not rel or rel.endswith('.md') or '/evals/' in rel:
+        continue
+    try:
+        lines = open(os.path.join(home, rel), encoding='utf-8').read().split('\n')
+    except (OSError, UnicodeDecodeError):
+        continue
+    for number, line in enumerate(lines, 1):
+        code = line.strip()
+        if not code or code.startswith(('#', '//', '<!--', '*', '/*')):
+            continue
+        code = re.sub(r'\s#\s.*$', '', code)          # a comment after a shell or python line
+        code = re.sub(r'\s//\s.*$', '', code)
+        found = pattern.search(code)
+        if found:
+            hits.append(f'{rel}:{number}: {found.group(1)}: {line.strip()[:120]}')
+for hit in hits:
+    print(hit)
+print(f'check-repo: {len(hits)} line(s) with this user\'s values, looked for {len(values)} value(s) in {sum(1 for f in files if f)} file(s)')
+sys.exit(1 if hits else 0)
+PY

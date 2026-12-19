@@ -1,0 +1,38 @@
+#!/bin/bash
+# vault-refresh - keep this PC's vault copy (dure where vault) at origin's main, so its agents read fresh skills and
+# notes. Agents pull it before they write, but a PC whose agents seldom write there (a laptop) only ever fetched: on
+# 11-12 the MacBook's copy was 104 commits behind and its skill links read the 11-11 skills. up.sh starts this,
+# detached, every 5 minutes; it pulls at most every 15 minutes, and only when nothing is in the way: the copy on main,
+# no change to a tracked file, nothing of its own still to push. vault-git pulls under the lock agents' saves take.
+# Quiet unless the copy moved or the pull failed.
+set -uo pipefail
+umask 077
+# shellcheck disable=SC1091
+. "${DURE_HOME:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)}/lib/env.sh" || exit 0
+stamp="$DURE_STATE/vault-refresh.at"
+[ -z "$(find "$stamp" -mmin -15 2>/dev/null)" ] || exit 0
+# one at a time: a lock directory, taken back when a killed run left it over an hour ago
+LOCK="$DURE_RUN/vault-refresh.lock.d"
+[ -z "$(find "$LOCK" -maxdepth 0 -mmin +60 2>/dev/null)" ] || rmdir "$LOCK" 2>/dev/null || true
+mkdir "$LOCK" 2>/dev/null || exit 0
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+touch "$stamp"
+vault=$("$DURE_HOME/bin/dure" where vault 2>/dev/null | head -1)
+[ -n "$vault" ] && [ -d "$vault/.git" ] || exit 0
+g() { git --no-optional-locks -C "$vault" "$@"; }
+[ "$(g symbolic-ref --short -q HEAD)" = main ] || exit 0
+[ -z "$(g status --porcelain --untracked-files=no 2>/dev/null)" ] || exit 0
+[ "$(g rev-list --count '@{upstream}..HEAD' 2>/dev/null || echo 1)" = 0 ] || exit 0
+before=$(g rev-parse --short=7 HEAD 2>/dev/null) || exit 0
+# a pull stuck on a dead connection must not keep vault-git's lock from the agents' saves: timeout, else perl's alarm
+# (macOS has no timeout); the lock goes with the process
+t=()
+if command -v timeout >/dev/null 2>&1; then t=(timeout 300)
+elif command -v perl >/dev/null 2>&1; then t=(perl -e 'alarm shift; exec @ARGV' 300); fi
+# ${t[@]+…}: macOS bash 3.2 calls an empty array unbound under set -u
+if VAULT="$vault" ${t[@]+"${t[@]}"} "$DURE_HOME/tools/vault-git/vault-git" pull >/dev/null 2>&1; then
+  after=$(g rev-parse --short=7 HEAD 2>/dev/null)
+  [ "$after" = "$before" ] || echo "[$(date +%Y-%m-%dT%H:%M:%S)] vault-refresh: $vault $before..$after"
+else
+  echo "[$(date +%Y-%m-%dT%H:%M:%S)] vault-refresh: the pull of $vault failed; tried again in 15 minutes"
+fi

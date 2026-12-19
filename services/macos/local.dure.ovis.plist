@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- 두레: Ovis (lib/ovis.sh execs bun) as hosts/<name>.env serves it, kept running by launchd: the
+       macOS form of a Linux PC's tmux restart loop. ovis.sh refuses until the herdr server answers, so
+       launchd retries every ThrottleInterval seconds; `dure server-restart` kills bun and launchd starts it. -->
+  <key>Label</key><string>local.dure.ovis</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>__DURE__/lib/ovis.sh</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>EnvironmentVariables</key>
+  <dict><key>LANG</key><string>en_US.UTF-8</string></dict>
+  <!-- the Codex daemon Ovis starts (a recovery after a reboot, the update tab's daemon restart) runs the Codex agents'
+       commands and keeps this process's dataless-file policy: on, as when the daemon was started from a terminal,
+       so Google Drive files that are not downloaded yet open (launchd's default is off) -->
+  <key>MaterializeDatalessFiles</key><true/>
+  <key>StandardOutPath</key><string>__LOGS__/ovis.log</string>
+  <key>StandardErrorPath</key><string>__LOGS__/ovis.log</string>
+</dict>
+</plist>

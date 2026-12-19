@@ -1,0 +1,242 @@
+#!/bin/bash
+# pc-add - attach a new member PC to 두레 from this one: `dure pc add <pc>` shows what it would do, `--apply` does it
+# Safe to run again: each step looks first.
+# Run it on a PC that runs Ovis, reaches <pc> by ssh with a key, and has <pc>'s platform (its parts are copied from
+# here). What it needs before: <pc>'s note in the vault (_dure/personal/pcs/<pc>.md, role member, no tunnel_port yet) and a
+# key login to <pc> (the user's ssh-copy-id, once). What it leaves to the hub: its ssh name for <pc>, the token, then
+# tunnel_port in the note and a deploy (printed at the end).
+#   1 check <pc> against its note    2 its name    3 a GitHub deploy key per repo (made there; a person registers it)
+#   4 the three clones (dure, Ovis, vault)    5 the parts (herdr, Node, Bun)    6 its install.sh --apply
+#   7 its first Ovis release and `dure up`    8 the hub's tunnel key in its authorized_keys
+# A Mac is attached from the hub (a Mac, so its parts copy): there the hub's own key for it is given with
+# --hub-key and where it may come from with --hub-from (the hub has no line of its own to copy the options from).
+set -uo pipefail
+umask 077
+# shellcheck disable=SC1091
+. "${DURE_HOME:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)}/lib/env.sh" || exit 1
+# shellcheck disable=SC1091
+. "$DURE_HOME/lib/pcvalues.sh"
+pc=${1:-}; shift || true; MODE=diff; hubkey_given=""; hubfrom=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --apply) MODE=apply ;;
+    --hub-key) hubkey_given=${2:-}; shift ;;
+    --hub-from) hubfrom=${2:-}; shift ;;
+    *) echo "dure pc add: unknown option $1" >&2; exit 2 ;;
+  esac; shift
+done
+[ -n "$pc" ] && printf '%s' "$pc" | grep -qE '^[a-z0-9][a-z0-9-]{0,63}$' || { echo "usage: dure pc add <pc> [--apply] [--hub-key '<the hub's public key for it>'] [--hub-from <where the hub comes from, e.g. 100.64.0.0/10>]" >&2; exit 2; }
+[ -z "$hubfrom" ] || printf '%s' "$hubfrom" | grep -qE '^[0-9a-fA-F.:/,*?]+$' || { echo "dure pc add: --hub-from takes addresses or ranges (sshd's from= pattern)" >&2; exit 2; }
+[ -z "$hubkey_given" ] || printf '%s' "$hubkey_given" | grep -qE '^(ssh-ed25519|ssh-rsa|ecdsa-[a-z0-9-]+) [A-Za-z0-9+/=]+' \
+  || { echo "dure pc add: --hub-key takes a public key line that starts with its type (ssh-ed25519 …), no options before it" >&2; exit 2; }
+[ "$pc" != "$DURE_PC" ] || { echo "dure pc add: $pc is this PC" >&2; exit 2; }
+problems=0; stopped=""
+say() { printf '%-8s %s\n' "$1" "$2"; }
+todo() { if [ "$MODE" = apply ]; then say apply "$1"; return 0; else say diff "$1"; return 1; fi; }
+bad() { say MISSING "$1"; problems=$((problems + 1)); }
+stop() { bad "$1"; echo "stopped ($MODE): $problems problem(s)"; exit 1; }
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=15 -o ControlMaster=no -o ControlPath=none)
+on() { "${SSH[@]}" "$pc" "$@" </dev/null 2>/dev/null; }   # a command there (its login shell's module notes go to stderr)
+q() { printf '%q' "$1"; }
+TMPS=$(mktemp -d "${TMPDIR:-/tmp}/dure-pc-add.XXXXXX") || exit 1
+trap 'rm -rf "$TMPS"' EXIT
+echo "dure pc add ($MODE) $pc from $DURE_PC (dure $(git -C "$DURE_HOME" rev-parse --short=7 HEAD))"
+
+# 0 its note: the vault's _dure/personal/pcs/<pc>.md at origin/main, read as its install will read it
+VAULT="$DURE_VAULT" "$DURE_HOME/tools/vault-git/vault-git" run -- fetch -q origin >/dev/null 2>&1 || say note "the vault's origin did not answer: its last fetched main is read"
+vrev=$(git -C "$DURE_VAULT" rev-parse -q --verify refs/remotes/origin/main 2>/dev/null || true)
+note_path="_dure/personal/pcs/$pc.md"
+[ -n "$vrev" ] && git -C "$DURE_VAULT" show "$vrev:$note_path" > "$TMPS/note" 2>/dev/null \
+  || stop "no $note_path at the vault's origin/main: write it first (templates/pc.md), and save it"
+pcv_env "$pc" "$TMPS/note" "$note_path" > "$TMPS/values" 2>"$TMPS/errs" || { sed 's/^/         /' "$TMPS/errs"; stop "its note cannot be used (above)"; }
+val() { ( unset "$1"; . "$TMPS/values"; printf '%s' "${!1:-}" ); }
+role=$(val DURE_ROLE); os=$(val DURE_OS); arch=$(val DURE_ARCH); home=$(val DURE_PC_HOME); python=$(val DURE_PYTHON)
+autostart=$(val DURE_AUTOSTART)
+[ "$role" = member ] || stop "$pc's note says role $role: pc add attaches a member (a compute PC gets nothing installed)"
+[ "$os-$arch" = "$DURE_OS-$DURE_ARCH" ] || stop "$pc is $os-$arch, this PC $DURE_OS-$DURE_ARCH: its parts cannot be copied from here"
+say ok "note $note_path at $(git -C "$DURE_VAULT" rev-parse --short=7 "$vrev"): member, $os-$arch, home $home"
+
+# 1 reach it and check it against its note
+on true || stop "no key login to $pc: the user runs \`ssh-copy-id -i ~/.ssh/id_rsa.pub $pc\` here once (its password; never written anywhere)"
+# a Mac says arm64 for what the notes call aarch64; Linux's C library, or the Mac's system version, decides what runs
+on 'm=$(uname -m); [ "$m" = arm64 ] && m=aarch64; echo "arch=$m"; echo "home=$HOME"
+if [ "$(uname -s)" = Darwin ]; then echo "macos=$(sw_vers -productVersion)"; else ldd --version 2>&1 | head -1 | sed "s/.* /glibc=/"; fi
+for c in git tmux crontab rsync; do command -v $c >/dev/null && echo "has=$c"; done' > "$TMPS/facts"
+fact() { sed -n "s/^$1=//p" "$TMPS/facts" | tr '\n' ' ' | sed 's/ $//'; }
+[ "$(fact arch)" = "$arch" ] || bad "$pc's machine is $(fact arch), its note says $arch"
+[ "$(fact home)" = "$home" ] || bad "$pc's home is $(fact home), its note says $home"
+if [ "$os" = macos ]; then
+  macos=$(fact macos); case "$macos" in 1[3-9]*|[2-9][0-9]*) say ok "macOS $macos (Bun needs 13)" ;; *) bad "macOS '$macos' on $pc: Bun needs 13 or later" ;; esac
+else
+  glibc=$(fact glibc); case "$glibc" in 2.2[89]*|2.[3-9]*|[3-9].*) say ok "glibc $glibc (Node $NODE_VERSION needs 2.28)" ;; *) bad "glibc '$glibc' on $pc: Node $NODE_VERSION needs 2.28 or later" ;; esac
+fi
+on "test -x $(q "$python")" && say ok "python $python" || bad "no $python on $pc (its note's python)"
+for c in git rsync tmux; do case " $(fact has) " in *" $c "*) ;; *) bad "no $c on $pc" ;; esac; done
+[ "$autostart" != cron ] || case " $(fact has) " in *" crontab "*) ;; *) bad "no crontab on $pc (its note's autostart: cron)" ;; esac
+[ "$problems" = 0 ] || stop "$pc does not match its note (above)"
+
+# 2 its name
+if [ "$(on 'cat ~/.config/dure/pc')" = "$pc" ]; then say ok "its name in ~/.config/dure/pc"
+elif todo "write $pc to $pc:~/.config/dure/pc"; then
+  on "mkdir -p ~/.config/dure && chmod 700 ~/.config/dure && printf '%s\n' $(q "$pc") > ~/.config/dure/pc && chmod 600 ~/.config/dure/pc" || bad "could not write its name"
+fi
+
+# where the new PC keeps the vault: where this PC keeps its own, under its home (no one's folder name in this script);
+# written to its ~/.config/dure/vault, as dure init writes this PC's
+case "$DURE_VAULT" in "$HOME"/*) vault_rel=${DURE_VAULT#"$HOME"/} ;; *) vault_rel=$(basename "$DURE_VAULT") ;; esac
+if [ "$(on 'cat ~/.config/dure/vault')" = "$home/$vault_rel" ]; then say ok "its vault's place in ~/.config/dure/vault"
+elif todo "write $home/$vault_rel to $pc:~/.config/dure/vault"; then
+  on "mkdir -p ~/.config/dure && chmod 700 ~/.config/dure && printf '%s\n' $(q "$home/$vault_rel") > ~/.config/dure/vault && chmod 600 ~/.config/dure/vault" || bad "could not write its vault's place"
+fi
+
+# 3 a GitHub deploy key per repo, made on <pc> (the private key never leaves it), the way this PC has them: the repo's
+# name and <pc> (dure_<pc>), one clone's core.sshCommand each. GitHub takes a key for one repo only; a person with the
+# repos (the user) registers each public key: dure and Ovis read, the vault write
+repos=("dure|$(git -C "$DURE_OPT/dure" remote get-url origin)|$DURE_OPT/dure|.local/opt/dure/dure|read"
+       "ovis|$(git -C "$DURE_OVIS_REPO" remote get-url origin)|$DURE_OVIS_REPO|.local/opt/dure/ovis|read"
+       "$(basename "$(git -C "$DURE_VAULT" remote get-url origin)" .git)|$(git -C "$DURE_VAULT" remote get-url origin)|$DURE_VAULT|$vault_rel|write")
+# github.com's host key as this PC has checked it, so <pc>'s first connection there is compared, not just taken
+if on "ssh-keygen -F github.com >/dev/null"; then say ok "$pc knows github.com's host key"
+else
+  ghkeys=$(ssh-keygen -F github.com 2>/dev/null | grep -v '^#' || true)
+  if [ -z "$ghkeys" ]; then bad "this PC's known_hosts has no github.com: connect to it once here first"
+  elif todo "give $pc this PC's github.com host key lines (known_hosts)"; then
+    printf '%s\n' "$ghkeys" | "${SSH[@]}" "$pc" 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/known_hosts && chmod 600 ~/.ssh/known_hosts' 2>/dev/null || bad "could not add github.com's host key on $pc"
+  fi
+fi
+unregistered=0
+for r in "${repos[@]}"; do
+  IFS='|' read -r name url _ _ access <<< "$r"; key="~/.ssh/${name}_$pc"
+  case "$url" in git@*|ssh://*) ;; *) stop "this PC's $name clone has origin $url: pc add copies the ssh origins of this PC's clones" ;; esac
+  if ! on "test -f $key"; then
+    todo "make the deploy key $pc:$key (ed25519) for $url ($access)" && { on "mkdir -p ~/.ssh && chmod 700 ~/.ssh && ssh-keygen -q -t ed25519 -N '' -C '$name deploy key $pc' -f $key" || bad "could not make $key"; }
+  fi
+  if on "GIT_SSH_COMMAND='ssh -i $key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes' git ls-remote -q $(q "$url") HEAD >/dev/null"; then say ok "$pc reads $url with $key"
+  else
+    unregistered=$((unregistered + 1))
+    bad "$pc's key $key is not on $url yet: register it as a deploy key ($access): $(on "cat $key.pub" || echo '(made with --apply)')"
+  fi
+done
+[ "$unregistered" = 0 ] || stop "register the keys above on GitHub, then run this again"
+
+# 4 the clones: dure at the revision this PC runs, Ovis (branch dure), the vault
+# the revision this PC runs: its dure clone in its place (pc add may run from a work clone)
+run_clone="$DURE_OPT/dure"; rev=$(git -C "$run_clone" rev-parse HEAD); short=$(git -C "$run_clone" rev-parse --short=7 HEAD)
+for r in "${repos[@]}"; do
+  IFS='|' read -r name url _ dir _ <<< "$r"; key="~/.ssh/${name}_$pc"
+  if on "test -d ~/$dir/.git"; then say ok "clone $pc:~/$dir"
+  elif todo "clone $url to $pc:~/$dir"; then
+    branch=""; [ "$name" = ovis ] && branch="-b dure"
+    on "mkdir -p \"\$(dirname ~/$dir)\" && git clone -q $branch -c core.sshCommand='ssh -i $key -o IdentitiesOnly=yes' $(q "$url") ~/$dir" || bad "could not clone $url on $pc"
+  fi
+done
+if [ "$(on "git -C ~/.local/opt/dure/dure rev-parse HEAD")" = "$rev" ]; then say ok "its dure clone is at $short, as here"
+elif todo "move its dure clone to $short, the revision this PC runs"; then
+  on "git -C ~/.local/opt/dure/dure fetch -q origin && git -C ~/.local/opt/dure/dure checkout -q -B main $rev" || bad "could not move its dure clone to $rev"
+fi
+
+# its vault clone's commit name and address: this PC's vault copy's (its own config or the global one), so an agent's
+# dure vault save there commits as here. Handed over on stdin, not on a command line here
+vname=$(git -C "$DURE_VAULT" config user.name 2>/dev/null || true); vmail=$(git -C "$DURE_VAULT" config user.email 2>/dev/null || true)
+if [ "$(on "git -C ~/$vault_rel config user.name >/dev/null && git -C ~/$vault_rel config user.email >/dev/null && echo set")" = set ]; then
+  say ok "its vault clone's commit name and address"
+elif [ -z "$vname" ] || [ -z "$vmail" ]; then bad "no commit name and address in this PC's vault copy to give $pc (git config user.name, user.email)"
+elif todo "its vault clone's commit name and address, as this PC's vault copy has them"; then
+  printf '%s\n%s\n' "$vname" "$vmail" | "${SSH[@]}" "$pc" "IFS= read -r n && IFS= read -r e && git -C ~/$vault_rel config user.name \"\$n\" && git -C ~/$vault_rel config user.email \"\$e\"" 2>/dev/null \
+    || bad "could not give its vault clone a commit name and address"
+fi
+
+# 5 the parts this PC has, checked against versions.env (install.sh checks them there again)
+rel() { printf '%s' "${1#"$HOME"/}"; }
+copy_part() {   # copy_part <name> <path here> <path there, from home> <file to hash, from the path> <sha var>
+  local name=$1 here=$2 there=$3 file=$4 want=${!5:-}
+  local got; got=$(on "{ sha256sum ~/$there$file 2>/dev/null || shasum -a 256 ~/$there$file 2>/dev/null; } | cut -d' ' -f1")
+  if [ -n "$want" ] && [ "$got" = "$want" ]; then say ok "$name on $pc (sha256 as versions.env)"; return; fi
+  todo "copy $name to $pc:~/$there" || return 0
+  on "mkdir -p ~/.local/bin ~/.local/opt/dure && chmod 700 ~/.local/opt/dure" || true
+  # its login shell may print notes on stderr (module loads): shown only when the copy fails
+  rsync -a -e "${SSH[*]}" "$here" "$pc:$there" 2>"$TMPS/rsync" || { sed 's/^/         /' "$TMPS/rsync"; bad "could not copy $name to $pc"; }
+}
+plat="${DURE_OS}_${DURE_ARCH}"
+copy_part herdr "$HERDR_BIN" "$(rel "$HERDR_BIN")" "" "HERDR_SHA256_$plat"
+copy_part node "$NODE_DIR/" "$(rel "$NODE_DIR")/" "bin/node" "NODE_SHA256_$plat"
+copy_part bun "$BUN_DIR/" "$(rel "$BUN_DIR")/" "bun" "BUN_SHA256_$plat"
+
+# 6 its install (values from the vault, places, the command, the shell rc block, start at boot, the agents' settings).
+# Its first run misses the Ovis release (step 7 makes it); its problems are counted once that is there (7b)
+if on "test -x ~/.local/opt/dure/dure/install.sh"; then
+  if [ "$MODE" = apply ]; then say apply "$pc: install.sh --apply"; on "~/.local/opt/dure/dure/install.sh --apply" | grep -vE '^(ok |$)' | sed 's/^/         /'
+  else say diff "$pc: install.sh --apply, which would now:"; on "~/.local/opt/dure/dure/install.sh" | grep -vE '^(ok |$)' | sed 's/^/         /'; fi
+else say diff "$pc: install.sh --apply (once its dure clone is there)"; fi
+
+# 7 herdr up (a release's test needs its server), then its first Ovis release: built there from its Ovis clone, tested
+# on a throwaway socket, switched to. Until then up.sh's Ovis loop has nothing to run; cron runs up.sh every 5 minutes
+health() { on "curl -s -o /dev/null -w '%{http_code}' --max-time 10 --unix-socket ~/.local/run/dure/web.sock http://$DURE_WEB_HOST/api/health"; }
+hsock="~/.config/herdr/sessions/$(val HERDR_SESSION)/herdr.sock"
+if on "test -S $hsock"; then say ok "its herdr server runs (session $(val HERDR_SESSION))"
+elif [ "$autostart" = launchd ]; then
+  # a Mac's herdr, and the agents in it, start from its launchd (the user's GUI session: macOS asks there for its
+  # protected folders), never from this ssh: its install has loaded local.dure.hub-up, which runs up.sh
+  if todo "$pc: start its herdr server from its launchd (launchctl kickstart local.dure.hub-up)"; then
+    on "launchctl kickstart gui/\$(id -u)/local.dure.hub-up && for _ in \$(seq 1 30); do test -S $hsock && exit 0; sleep 1; done; exit 1" \
+      || bad "its herdr server did not start from launchd (~/.local/state/dure/logs/hub-up.log there)"
+  fi
+elif todo "$pc: dure up (its herdr server, and Ovis once it has a release)"; then
+  on "~/.local/opt/dure/dure/lib/up.sh" | sed 's/^/         /'
+fi
+if on "test -d ~/.local/opt/dure/current/dist"; then say ok "its Ovis release $(on 'readlink ~/.local/opt/dure/current')"
+elif todo "$pc: dure here deploy $short (builds its first Ovis release)"; then
+  # its own errors with it (update.sh's die says why on stderr; on() drops only ssh's own)
+  out=$(on "~/.local/opt/dure/dure/bin/dure here deploy $rev 2>&1"); rc=$?
+  printf '%s\n' "$out" | tail -4 | sed 's/^/         /'
+  [ "$rc" = 0 ] || bad "its first deploy failed (rc $rc; ~/.local/state/dure/logs there)"
+fi
+if [ "$(health)" = 200 ]; then say ok "its Ovis answers on its socket"
+elif [ "$MODE" = apply ]; then bad "its Ovis does not answer yet (~/.local/state/dure/logs/ovis.log there; up.sh starts it within 5 minutes)"
+else say diff "$pc: its Ovis answering on ~/.local/run/dure/web.sock"; fi
+# 7b its install has nothing left to do (the deploy ran it): what it still misses is a problem here
+if on "test -d ~/.local/opt/dure/current/dist"; then
+  missing=$(on "~/.local/opt/dure/dure/install.sh" | grep '^MISSING' || true)
+  if [ -z "$missing" ]; then say ok "its install: nothing missing"
+  else while IFS= read -r line; do bad "$pc: ${line#MISSING  }"; done <<< "$missing"; fi
+fi
+
+# 8 the hub's tunnel key for <pc> (--hub-key: the hub makes one per PC; else the one this PC has), with
+# the options this PC's hub line has: where the hub may come from, no pty or agent, port forwarding. Commands run
+# (the hub's deploy needs them)
+hubline=$(grep -E 'port-forwarding' "$HOME/.ssh/authorized_keys" 2>/dev/null | grep -E ' hub ' || true)
+keyre='(ssh-ed25519|ssh-rsa|ecdsa-[a-z0-9-]+) [A-Za-z0-9+/=]+'
+# on the hub there is no hub line to copy: the options are the members' with --hub-from for where it comes from
+[ -n "$hubline" ] || [ -z "$hubfrom" ] || [ -z "$hubkey_given" ] || hubline="from=\"$hubfrom\",restrict,port-forwarding $hubkey_given"
+if [ "$(printf '%s\n' "$hubline" | grep -c .)" != 1 ]; then bad "this PC's authorized_keys has no single hub line (port-forwarding, ' hub '): on the hub, give --hub-key and --hub-from"
+else
+  opts=$(printf '%s' "$hubline" | sed -E "s/[ ]*$keyre.*//")
+  hubkey=$(printf '%s' "${hubkey_given:-$hubline}" | grep -oE "$keyre" | head -1)
+  if [ -z "$hubkey" ]; then bad "--hub-key '$hubkey_given' is not a public key line"
+  elif on "grep -F $(q "$hubkey") ~/.ssh/authorized_keys | grep -q port-forwarding"; then say ok "the hub's tunnel key is in $pc's authorized_keys"
+  elif on "grep -qF $(q "$hubkey") ~/.ssh/authorized_keys"; then
+    # put in by hand without options (a Mac's first login from the hub): the same line again, with the options
+    if todo "give the hub's key on $pc the options of a hub line: $opts"; then
+      line="$opts $hubkey dure hub to $pc $(date +%Y-%m-%d)"
+      on "f=~/.ssh/authorized_keys; grep -vF $(q "$hubkey") \"\$f\" > \"\$f.dure-new\"; printf '%s\n' $(q "$line") >> \"\$f.dure-new\" && chmod 600 \"\$f.dure-new\" && mv \"\$f.dure-new\" \"\$f\"" || bad "could not put the options on the hub's key on $pc"
+    fi
+  elif [ -z "$hubkey_given" ] && on "grep -q 'dure hub to $pc ' ~/.ssh/authorized_keys"; then say ok "a hub tunnel key is in $pc's authorized_keys (its own: dure hub to $pc)"
+  elif todo "add the hub's tunnel key ${hubkey_given:+(given) }to $pc:~/.ssh/authorized_keys with this PC's options for it: $opts"; then
+    line="$opts $hubkey dure hub to $pc $(date +%Y-%m-%d)"
+    on "mkdir -p ~/.ssh && chmod 700 ~/.ssh && printf '%s\n' $(q "$line") >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys" || bad "could not add the hub's key on $pc"
+  fi
+fi
+
+# a disk cloned from another PC keeps its ssh host key: then host keys cannot tell the two apart
+mine=$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null | awk '{print $2}')
+theirs=$(ssh-keygen -F "$pc" -l 2>/dev/null | awk '$2 == "ED25519" {print $3}' | head -1)
+[ -z "$mine" ] || [ "$mine" != "$theirs" ] || say note "$pc's ssh host key is this PC's ($mine): a cloned disk; host keys cannot tell them apart"
+
+echo "done ($MODE): $problems problem(s)"
+[ "$problems" != 0 ] || [ "$MODE" != apply ] || cat <<EOF
+next, on the hub: an ssh name $pc (HostName $( (getent hosts "$pc" 2>/dev/null || true) | awk '{print $2}' | head -1 | grep . || ssh -G "$pc" | awk '/^hostname /{print $2}')) with its tunnel key; its token:
+  scp -p $pc:.local/state/dure/ovis/token ~/.config/dure/secrets/pcs/$pc.token
+then tunnel_port in $note_path (a port no other member has), saved, and a deploy of the running revision.
+Before opening agents on $pc, sign in to their engines there (for Codex, check codex login status and if needed run codex login --device-auth).
+EOF
+[ "$problems" = 0 ]

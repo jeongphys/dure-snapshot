@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""vault-git — 볼트 git을 잠금 아래에서 쓴다 (한 볼트 사본을 여러 에이전트가 함께 쓸 때 git 명령이 겹치지 않게).
+
+  vault-git pull                          잠금 → git pull --rebase --autostash
+  vault-git save -m MSG -- PATH...        잠금 → add PATH → commit(PATH만) → pull --rebase --autostash → push
+  vault-git save -F MSGFILE -- PATH...    메시지를 파일에서
+  vault-git run -- GITARGS...             잠금 → git GITARGS (예: vault-git run -- status -sb)
+
+- 볼트 위치: $VAULT, 없으면 $DURE_VAULT(dure 명령이 넘긴다), 없으면 ~/.config/dure/vault에 적힌 경로(dure init). 셋 다 없으면 멈춘다.
+- 잠금: <볼트>/.git/vault-git.lock (fcntl.flock). 최대 180초 기다린다.
+- save는 PATH로 준 파일만 커밋한다(다른 에이전트가 올려 둔 것이 섞이지 않게). 바뀐 것이 없으면 커밋 없이 pull·push만.
+- rebase 충돌이면 abort 뒤 이번 save의 커밋만 패치로 보존하고 거둔다. 최신을 pull한 뒤 다시 써서 저장할 때까지 종료 코드 2. push 거부도 2. force는 쓰지 않는다.
+Python 3.6+, 표준 라이브러리만 (Linux·macOS).
+"""
+import fcntl, os, re, subprocess, sys, tempfile, time, unicodedata
+
+VAULT = LOCK = None  # main이 find_vault()로 정한다(--help는 볼트 없이 된다)
+ARCHIVE_INDEX = 'archive/00-archive.md'
+
+
+def find_vault():
+    """볼트 자리: $VAULT → $DURE_VAULT(dure 명령이 넘긴다) → ~/.config/dure/vault(dure init과 install이 쓰는 경로 한 줄). 없으면 멈춘다."""
+    path = os.environ.get("VAULT") or os.environ.get("DURE_VAULT")
+    if not path:
+        try:
+            with open(os.path.expanduser("~/.config/dure/vault"), encoding="utf-8") as f:
+                path = f.readline().strip()
+        except OSError:
+            path = ""
+    path = os.path.expanduser(path) if path else ""
+    if not path:
+        sys.exit("볼트 자리를 모릅니다: $VAULT·$DURE_VAULT가 없고 ~/.config/dure/vault도 없습니다. dure init으로 적으세요.")
+    if not os.path.isdir(path):
+        sys.exit("볼트 자리 %s가 없습니다($VAULT·$DURE_VAULT나 ~/.config/dure/vault). dure init으로 고치세요." % path)
+    return path
+
+
+def git(*args, check=False):
+    r = subprocess.run(["git", "-C", VAULT] + list(args), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    if r.stdout.strip():
+        print(r.stdout.rstrip())
+    if check and r.returncode != 0:
+        raise SystemExit(r.returncode)
+    return r
+
+
+def lock():
+    fh = open(LOCK, "w")
+    t0 = time.time()
+    while True:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except BlockingIOError:
+            if time.time() - t0 > 180:
+                sys.exit("vault-git: 잠금을 180초 안에 얻지 못했다 (%s). 다른 git 작업이 오래 걸리는지 본다." % LOCK)
+            time.sleep(0.5)
+
+
+def git_value(*args):
+    """Read Git metadata without putting it (or the contents of the recovery patch) in the output."""
+    result = subprocess.run(['git', '-C', VAULT, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            universal_newlines=True)
+    return result.stdout.strip() if result.returncode == 0 else ''
+
+
+def revision(name):
+    return git_value('rev-parse', '--verify', '-q', name)
+
+
+def rebase_in_progress():
+    return any(os.path.isdir(os.path.join(VAULT, '.git', name)) for name in ('rebase-merge', 'rebase-apply'))
+
+
+def pending_commits():
+    if revision('@{upstream}') and git_value('rev-list', '@{upstream}..HEAD'):
+        print('이 PC에 남은 미전송 커밋:')
+        git('log', '--oneline', '@{upstream}..HEAD')
+        print('남은 미전송 커밋은 작성자와 팀장에게 알리세요.')
+
+
+def backup_patch(base, tip):
+    # Keep a complete, binary-capable patch outside the tracked vault before moving its branch.
+    directory = os.path.join(VAULT, '.git', 'vault-git-recovery')
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    patch = subprocess.check_output(['git', '-C', VAULT, 'format-patch', '--stdout', '--binary', '--full-index',
+                                     '--no-signature', base + '..' + tip])
+    if not patch:
+        raise ValueError('거둘 커밋의 패치를 만들지 못했습니다.')
+    with tempfile.NamedTemporaryFile(mode='wb', prefix=tip[:12] + '-', suffix='.patch', dir=directory, delete=False) as f:
+        f.write(patch)
+        f.flush()
+        os.fsync(f.fileno())
+        return f.name
+
+
+def rework_commit(base, tip):
+    """Take back this save's one local commit, leaving the next pull to advance the branch."""
+    upstream = revision('@{upstream}')
+    if (not upstream or rebase_in_progress() or revision('HEAD') != tip or
+            git('merge-base', '--is-ancestor', tip, upstream).returncode != 1):
+        print('vault-git: 원격이나 현재 HEAD를 확인하지 못했거나 커밋이 이미 원격에 있습니다. 커밋은 거두지 않았습니다.')
+        return
+    try:
+        patch = backup_patch(base, tip)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print('vault-git: 패치를 보존하지 못해 커밋을 거두지 않았습니다. ' + str(error))
+        return
+    print('vault-git: 거둘 고침의 패치 · ' + patch)
+    # reset --keep refuses overwriting working edits, but clears the index. The index must be clean.
+    if revision('HEAD') != tip or git('diff', '--cached', '--quiet').returncode or git('reset', '--keep', base).returncode:
+        print('vault-git: HEAD나 파일 상태가 달라져 커밋을 거두지 않았습니다. 패치와 로컬 커밋을 확인하세요.')
+        return
+    print('vault-git: 이번 save의 자기 커밋만 거뒀습니다. 패치는 위 경로에 있습니다.')
+    print('dure vault pull로 최신을 다시 읽고 패치의 자기 고침을 그 위에 다시 써서 save 하세요.')
+    pending_commits()
+
+
+def pull(base=None, mine=None):
+    if rebase_in_progress():
+        print('vault-git: 진행 중인 rebase가 있습니다. 먼저 그 작업을 확인하세요.')
+        sys.exit(2)
+    start = revision('HEAD')
+    index = git_value('write-tree') if start else ''
+    r = git("pull", "--rebase", "--autostash")
+    if r.returncode != 0:
+        if rebase_in_progress():
+            if git('rebase', '--abort').returncode or revision('HEAD') != start:
+                print('vault-git: rebase를 되돌리지 못했습니다. 현재 작업과 커밋을 확인하세요.')
+                sys.exit(2)
+            print('vault-git: pull --rebase가 충돌로 멈춰 되돌렸습니다.')
+            # Git applies the autostash without --index on abort. Restore the pre-pull staged tree only if the
+            # index is known to be either that tree or HEAD; never overwrite unexpected index changes.
+            after = git_value('write-tree')
+            if not index or not after:
+                print('vault-git: 다른 작업의 stage 상태를 확인하지 못해 커밋을 거두지 않았습니다.')
+                sys.exit(2)
+            if after != index:
+                if after != revision(start + '^{tree}') or git('read-tree', index).returncode:
+                    print('vault-git: 다른 작업의 stage 상태를 확인하지 못해 커밋을 거두지 않았습니다.')
+                    sys.exit(2)
+                # read-tree restored the blobs but not their stat cache. Refresh clean entries; dirty ones
+                # legitimately make refresh return nonzero and must keep their staged/working versions.
+                git('update-index', '-q', '--refresh')
+            if index != revision(start + '^{tree}'):
+                print('vault-git: 다른 작업의 stage를 보존했습니다. 커밋은 거두지 않았습니다.')
+                pending_commits()
+            elif mine and base and start == mine:
+                rework_commit(base, mine)
+            else:
+                pending_commits()
+        sys.exit(2)
+    if git_value('ls-files', '--unmerged'):
+        print('vault-git: 임시 저장된 초안을 되돌리다가 충돌했습니다. 초안과 stash를 확인하세요. push하지 않았습니다.')
+        sys.exit(2)
+
+
+def parse_archive_rules(text):
+    index = ARCHIVE_INDEX
+    try:
+        text = text.decode('utf-8') if isinstance(text, bytes) else text
+    except UnicodeDecodeError:
+        sys.exit(f'{index}를 UTF-8로 고친 뒤 이 파일만 먼저 저장해 주세요.')
+    section = re.split(r'(?m)^##[ \t]+볼트에서 옮긴 것[ \t]*\r?$', text, maxsplit=1)
+    if len(section) == 1:
+        return None
+    body = re.split(r'(?m)^#{1,2} ', section[1], maxsplit=1)[0]
+    rows = [[cell.strip().strip(chr(96)) for cell in line.strip().strip('|').split('|')]
+            for line in body.splitlines() if line.lstrip().startswith('|')]
+    if len(rows) < 2 or '옛 자리' not in rows[0] or '이어 받은 프로젝트' not in rows[0]:
+        sys.exit(f'{index}의 ‘볼트에서 옮긴 것’ 표를 고친 뒤 이 파일만 먼저 저장해 주세요.')
+    source, target = rows[0].index('옛 자리'), rows[0].index('이어 받은 프로젝트')
+    roots = {}
+    for row in rows[2:]:
+        if len(row) <= max(source, target) or not row[source].strip('/'):
+            sys.exit(f'{index}의 ‘옛 자리’와 ‘이어 받은 프로젝트’ 칸을 고친 뒤 이 파일만 먼저 저장해 주세요.')
+        root = unicodedata.normalize('NFC', row[source].strip('/')) + '/'
+        roots[root] = row[target]
+    return roots or None
+
+
+def archive_rules():
+    """The migration commit activates the guard. Edits in the worktree cannot turn it off."""
+    index = ARCHIVE_INDEX
+    cmd = ['git', '-C', VAULT]
+    if not subprocess.check_output(cmd + ['ls-tree', '--name-only', 'HEAD', '--', index]):
+        return None
+    return parse_archive_rules(subprocess.check_output(cmd + ['show', 'HEAD:' + index]))
+
+
+def check_save(paths):
+    """Expand the exact git pathspec before staging, including broad directories, deletions and staged additions."""
+    cmd = ['git', '-C', VAULT]
+    if subprocess.call(cmd + ['rev-parse', '--quiet', '--verify', 'HEAD'], stdout=subprocess.DEVNULL):
+        return
+
+    def names(*args):
+        out = subprocess.check_output(cmd + list(args) + ['-z', '--'] + paths)
+        return {unicodedata.normalize('NFC', os.fsdecode(p)) for p in out.split(b'\0') if p}
+
+    diff = ('diff', '--name-only', '--no-renames', 'HEAD')
+    untracked = names('ls-files', '--others', '--exclude-standard')
+    selected = untracked | names(*diff)
+    changed = selected - {ARCHIVE_INDEX}
+    index_changed = ARCHIVE_INDEX in selected
+    if index_changed:
+        try:
+            with open(os.path.join(VAULT, ARCHIVE_INDEX), 'rb') as f:
+                worktree_roots = parse_archive_rules(f.read())
+        except FileNotFoundError:
+            worktree_roots = None
+    try:
+        head_roots = archive_rules()
+    except SystemExit:
+        # Git expands ./, directory and glob pathspecs; use the resulting files.
+        if index_changed and not changed and worktree_roots:
+            return
+        raise
+    if index_changed and head_roots and not worktree_roots:
+        sys.exit(f'{ARCHIVE_INDEX}의 ‘볼트에서 옮긴 것’ 표를 고친 뒤 이 파일만 먼저 저장해 주세요.')
+    if not changed:
+        return
+    roots = head_roots
+    if roots is None:
+        return
+    new = untracked | names(*diff, '--diff-filter=A')
+    for path in sorted(changed):
+        if path.startswith('archive/'):
+            sys.exit(f'{path} · archive 아래에는 저장할 수 없습니다.')
+        if path in new:
+            for old, project in roots.items():
+                if path.startswith(old):
+                    sys.exit(f'{path} · 옮긴 폴더에는 새 파일을 저장할 수 없습니다. 이어 받은 프로젝트 · {project}')
+
+
+def check_rebased_save():
+    """Check actual outgoing paths after rename-aware rebase, against the new HEAD."""
+    cmd = ['git', '-C', VAULT]
+    outgoing = subprocess.check_output(cmd + ['diff', '--name-only', '-z', '--no-renames', '@{upstream}', 'HEAD'])
+    if not outgoing:
+        return
+    roots = archive_rules()
+    if roots is None:
+        return
+    additions = subprocess.check_output(cmd + ['diff', '--name-only', '-z', '--no-renames', '--diff-filter=A', '@{upstream}', 'HEAD'])
+    new = {unicodedata.normalize('NFC', os.fsdecode(p)) for p in additions.split(b'\0') if p}
+    for raw in outgoing.split(b'\0'):
+        path = unicodedata.normalize('NFC', os.fsdecode(raw))
+        if not path or path == ARCHIVE_INDEX:
+            continue
+        if path.startswith('archive/') or (path in new and any(path.startswith(old) for old in roots)):
+            print(f'{path} · pull 뒤 archive 표 기준으로 저장할 수 없어 push하지 않았다.')
+            print('이 경로 때문에 push가 막힌 로컬 커밋:')
+            git('--literal-pathspecs', 'log', '--format=%h %s', '@{upstream}..HEAD', '--', os.fsdecode(raw))
+            print('이 커밋이 풀릴 때까지 이 PC의 다른 저장도 멈춥니다. 커밋은 로컬에 남아 있습니다.')
+            print('00-access 규칙 3에 따라 사용자에게 알리세요.')
+            print('확인 명령 · dure vault run -- log --oneline @{upstream}..HEAD')
+            raise SystemExit(2)
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    global VAULT, LOCK
+    VAULT = find_vault()
+    LOCK = os.path.join(VAULT, ".git", "vault-git.lock")
+    cmd, rest = argv[0], argv[1:]
+    fh = lock()
+    try:
+        if cmd == "pull":
+            if rest:
+                sys.exit('dure vault pull')
+            pull()
+        elif cmd == "run":
+            if rest[:1] == ["--"]:
+                rest = rest[1:]
+            return git(*rest).returncode
+        elif cmd == "save":
+            if "--" not in rest:
+                sys.exit("vault-git save: 커밋할 경로를 -- 뒤에 적는다")
+            i = rest.index("--")
+            opts, paths = rest[:i], rest[i + 1:]
+            if not paths or len(opts) != 2 or opts[0] not in ("-m", "-F"):
+                sys.exit("vault-git save -m MSG -- PATH... 또는 -F MSGFILE -- PATH...")
+            if rebase_in_progress():
+                print('vault-git: 진행 중인 rebase가 있습니다. 먼저 그 작업을 확인하세요.')
+                sys.exit(2)
+            if git_value('ls-files', '--unmerged'):
+                print('vault-git: 해결되지 않은 초안의 충돌이 있습니다. 초안과 stash를 먼저 확인하세요.')
+                sys.exit(2)
+            check_save(paths)
+            git("add", "--", *paths, check=True)
+            base, mine = revision('HEAD'), None
+            if git("diff", "--cached", "--quiet", "--", *paths).returncode != 0:
+                git("commit", opts[0], opts[1], "--", *paths, check=True)
+                tip = revision('HEAD')
+                if base and git_value('rev-list', '--parents', '-n', '1', tip).split() == [tip, base]:
+                    mine = tip
+            else:
+                print("vault-git: 바뀐 것이 없어 커밋하지 않는다")
+            pull(base, mine)
+            check_rebased_save()
+            if git("push").returncode != 0:
+                print("vault-git: push가 거부됐다. 다시 save(또는 pull 뒤 run -- push)하고, 결정 번호처럼 겹칠 수 있는 것은 pull 뒤에 확인한다.")
+                return 2
+            git("log", "--oneline", "-1")
+        else:
+            sys.exit("vault-git: 모르는 명령 %s (pull | save | run)" % cmd)
+    finally:
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        fh.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

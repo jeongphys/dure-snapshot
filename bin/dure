@@ -1,0 +1,218 @@
+#!/bin/bash
+# dure - the one command of 두레, for people and agents: what Ovis's web
+# panel does, the agent messages and notices, updates, and the vault's tools. The web is first; this is the way out
+# when it is down, and what an agent runs to restart itself.
+#   dure status                         this PC as its PC 상태 tab tells it (install.sh's check when Ovis is down)
+#   dure versions                       what every PC runs (on the hub: each attached PC through it)
+#   dure stopped                        the stopped agents this PC can start again
+#   dure restart PANE [--rc keep|new|off] [--wait-idle-min N] [--no-follow]
+#   dure recover KEY [--workspace W] [--rc keep|new|off] [--model M --effort E --bypass|--no-bypass]
+#   dure job ID                         follow a restart or recovery job to its end
+#   dure msg --from ME [--re ID] TO TEXT   an agent message to TO (X1, X2, X1@pc1) through the Hub (the agent-message skill); TEXT - reads stdin. Long content: a path
+#   dure msg --from ME --at ISO8601 TO TEXT   a one-time scheduled message (time with offset)
+#   dure msg --from ME --scheduled | --cancel ID   list one's schedules or cancel a pending one
+#   dure msgs [--limit N]               the Hub's message log, newest first
+#   dure agents                         every PC's agents a message can go to, by the names that reach them
+#   dure usage                          the usage windows (5h, week) and when each frees up, through the Hub
+#   dure notify --from ME [--asked] TEXT   one line (200 characters at most) to the user's phones through the Hub
+#                                       (the notify skill); --asked: the user asked for it
+#   dure where vault|drive|sync|data    this PC's place for one of the four features (off: exit 1)
+#   dure agent list | apply [CODE...] | rename OLD NEW [--title T] | add SYMBOL --pc PC --kind claude|codex|omp|agy --does D --dept DEPT
+#                                       the agent registry (_dure/agents.md): who of it runs where; make agents
+#                                       answer to their names (herdr name, Claude's title); rename one; add one (next number)
+#   dure agent open SYMBOL|CODE --from LEAD --pc PC --kind claude|codex|agy --does D --dept DEPT --cwd DIR
+#                                       a project lead opens a new agent on a PC via the Hub (open --help for options)
+#   dure agent change-kind CODE --from LEAD --kind KIND --cwd DIR --handoff NOTE
+#                                       change a resting team member's kind and open a new conversation (see --help)
+#   dure agent rest                     set this agent's row to 쉼 and close its window after the turn (끄기).
+#                                       Giving its own code does the same, even with --session and --cwd
+#   dure agent rest CODE --session ID --cwd DIR   for another agent or from outside an agent's window (그냥 닫기),
+#                                       set only CODE's row to 쉼 with the given conversation and folder
+#   dure agent wake CODE                set 일함 and empty 이어 받기 (켜기)
+#   dure notices [--for CODE] [--all|--peek] [--hook]   this pane's agent's unread notices (공지), now read; --all every
+#                                       one for it, --peek unread without marking them; --hook: a Claude hook's answer
+#   dure deploy REV [--force] [--no-switch] [--skip PC]...   one dure revision on every PC of this hub (attached PCs first;
+#                                       --skip passes a PC that does not answer by)
+#   dure rollback [--skip PC]...        every PC back to its previous dure revision and release, in the same order
+#   dure server-restart                 restart this PC's Ovis (launchd or the tmux loop starts it again)
+#   dure here deploy REV [--force] [--no-switch] | rollback | restart   this PC only (what dure deploy runs on each)
+#   dure up [--quiet]                   start herdr, and Ovis, when they are not running (what cron and launchd run)
+#   dure install [--apply]              compare this PC with this clone; --apply makes it so
+#   dure org status | add | use ORG [--from ME] | forget ORG | follow   every PC's Claude login (organization, when it ends);
+#                                       add another organization's login on this PC; switch every PC to ORG (--from ME: an agent the user asked to, from its pane, told after); follow:
+#                                       a PC that slept through a switch onto the organization it went to (lib/catch-up runs it)
+#   dure pc add PC [--apply]            attach a new member PC from this one (its note in the vault first; lib/pc-add)
+#   dure init PC VAULT [--clone URL] [--project GROUP/NAME --code XY --lead X0 --kind claude|codex] [--apply]
+#   dure project open GROUP/NAME --code XY --lead X0 --pc PC --kind claude|codex [--cwd DIR] [--apply]
+#   dure check-repo                     this repository holds none of this user's values (vault folder, PC names, homes)
+#   dure vault pull | save -m MSG -- PATH... | run -- GITARGS   the vault's git under its lock (vault-git)
+#   dure vault check [FILE...]         check the registry, skill list and given vault files without saving them
+#   dure skills link [--apply]          link the system skills (this clone) and the vault's skills for Claude and Codex
+#   dure skills map [--scope S] [--dept DEPT] [--full]   list those skills by scope (공용, 부서) and department
+#   dure memory-map [--commit]          the vault's memory map of this PC (memory-map)
+#   dure COMMAND ...                   run an executable in the vault's _dure/personal/commands/
+# The agent commands (status to job) ask this PC's own Ovis: through its socket with the token, or on
+# 127.0.0.1 as the PC itself (a hub behind tailscale serve). msg, msgs, agents, usage, notify ask the Hub, which keeps the
+# message log: on the Hub itself on 127.0.0.1, on a Remote PC through the reverse tunnel its tunnel opens here
+# (hub.sock, no token: the Hub takes it as its own loopback). The others run the scripts in this clone's lib/.
+set -euo pipefail
+# this clone: ~/.local/bin/dure is a link to its bin/dure
+DURE_HOME="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)"; export DURE_HOME
+LIB="$DURE_HOME/lib"
+cmd=${1:-help}; [ $# -gt 0 ] && shift
+case "$cmd" in
+  status|stopped|restart|recover|job)
+    # shellcheck disable=SC1091
+    source "$LIB/env.sh"
+    if [ "$DURE_LISTEN" = tailscale ]; then DURE_ENDPOINT="tcp:127.0.0.1:$DURE_PORT"; else DURE_ENDPOINT="unix:$DURE_RUN/web.sock"; fi
+    export DURE_ENDPOINT DURE_OVIS_TOKEN
+    code=0; "$DURE_PYTHON" -I "$LIB/agent.py" "$cmd" "$@" || code=$?
+    # 3: Ovis did not answer. Its PC 상태 cannot be asked then; install.sh still checks this PC
+    if [ "$cmd" = status ] && [ "$code" = 3 ]; then echo "Ovis does not answer: install.sh checks this PC instead" >&2; exec "$DURE_HOME/install.sh"; fi
+    exit "$code" ;;
+  msg|msgs|agents|usage|notify)
+    # shellcheck disable=SC1091
+    source "$LIB/env.sh"
+    if [ "$DURE_LISTEN" = tailscale ]; then DURE_ENDPOINT="tcp:127.0.0.1:$DURE_PORT"; else DURE_ENDPOINT="unix:$DURE_RUN/hub.sock"; fi
+    export DURE_ENDPOINT DURE_NO_TOKEN=1 DURE_WEB_HOST=localhost
+    exec "$DURE_PYTHON" -I "$LIB/agent.py" "$cmd" "$@" ;;
+  org)
+    # the Claude login of every PC and the organization switch: status and use ask the Hub, add and
+    # forget this PC's Ovis. add logs in to the other organization in a folder of its own, so the login in use stays as it is
+    # shellcheck disable=SC1091
+    source "$LIB/env.sh"
+    if [ "$DURE_LISTEN" = tailscale ]; then DURE_ENDPOINT="tcp:127.0.0.1:$DURE_PORT"; DURE_LOCAL_ENDPOINT="$DURE_ENDPOINT"
+    else DURE_ENDPOINT="unix:$DURE_RUN/hub.sock"; DURE_LOCAL_ENDPOINT="unix:$DURE_RUN/web.sock"; fi
+    # DURE_PC_NAME: use --from names the asking agent's PC to the Hub
+    export DURE_ENDPOINT DURE_LOCAL_ENDPOINT DURE_OVIS_TOKEN DURE_LOCAL_WEB_HOST="$DURE_WEB_HOST" DURE_PC_NAME="$DURE_PC"
+    export DURE_NO_TOKEN=1 DURE_WEB_HOST=localhost
+    sub=${1:-status}; [ $# -gt 0 ] && shift
+    case "$sub" in
+      status|use|forget|follow) exec "$DURE_PYTHON" -I "$LIB/agent.py" "claude-$sub" "$@" ;;
+      add)
+        claude=$(command -v claude || echo "$HOME/.local/bin/claude")
+        mkdir -p "$DURE_CACHE" && chmod 700 "$DURE_CACHE"
+        folder=$(mktemp -d "$DURE_CACHE/claude-login.XXXXXX")
+        # the folder goes at the end; on a Mac so does the Keychain item claude keeps that login in (named after the
+        # folder's path), which Ovis removes only once it has saved the login
+        forget_folder() {
+          rm -rf "$folder"
+          if [ "$DURE_OS" = macos ]; then
+            /usr/bin/security delete-generic-password -a "$USER" -s "Claude Code-credentials-$(printf %s "$folder" | shasum -a 256 | cut -c1-8)" >/dev/null 2>&1 || true
+          fi
+        }
+        trap forget_folder EXIT
+        echo "다른 조직의 Claude 로그인을 이 PC에 더합니다. 브라우저에서 그 조직으로 인증하세요. 지금 쓰는 로그인은 그대로입니다."
+        CLAUDE_CONFIG_DIR="$folder" "$claude" auth login "$@" || { echo "로그인이 끝나지 않아 더하지 않았습니다" >&2; exit 1; }
+        "$DURE_PYTHON" -I "$LIB/agent.py" claude-add "$folder" ;;
+      *) echo "dure $cmd: status | add [--email E] | use ORG [--from ME] | forget ORG | follow" >&2; exit 2 ;;
+    esac ;;
+  notices)
+    # shellcheck disable=SC1091
+    source "$LIB/env.sh"
+    # the notices and who read them are the Hub's (as msg); who asks is this pane's agent, which this PC's Ovis knows
+    if [ "$DURE_LISTEN" = tailscale ]; then DURE_ENDPOINT="tcp:127.0.0.1:$DURE_PORT"; DURE_LOCAL_ENDPOINT="$DURE_ENDPOINT"
+    else DURE_ENDPOINT="unix:$DURE_RUN/hub.sock"; DURE_LOCAL_ENDPOINT="unix:$DURE_RUN/web.sock"; fi
+    export DURE_ENDPOINT DURE_LOCAL_ENDPOINT DURE_OVIS_TOKEN DURE_LOCAL_WEB_HOST="$DURE_WEB_HOST" DURE_PC_NAME="$DURE_PC"
+    export DURE_NO_TOKEN=1 DURE_WEB_HOST=localhost
+    exec "$DURE_PYTHON" -I "$LIB/agent.py" notices "$@" ;;
+  where)
+    # the four features' places on this PC: vault, drive, sync, data from this PC's values; a
+    # Drive app folder written with * (its folder name holds the account) is the one folder it matches. Off: exit 1
+    what="${1:-}"
+    # shellcheck disable=SC1091
+    source "$LIB/env.sh"
+    case "$what" in
+      vault) place="$DURE_VAULT" ;; drive) place="${DURE_DRIVE:-}" ;; sync) place="${DURE_SYNC:-}" ;; data) place="${DURE_DATA:-}" ;;
+      *) echo "usage: dure where vault|drive|sync|data" >&2; exit 2 ;;
+    esac
+    [ -n "$place" ] || { echo "off: this PC ($DURE_PC) has no $what (its values in the vault: _dure/personal/pcs/$DURE_PC.md)" >&2; exit 1; }
+    # a Mac lets only herdr read the Drive app's folder: from cron or launchd it would wait on a permission dialog
+    if [ "$what" = drive ] && [ "$DURE_OS" = macos ] && [ -z "${HERDR_PANE_ID:-}" ] && [[ "$place" != [A-Za-z0-9_-]*:* || "$place" == /* ]]; then
+      echo "drive: $place is read only from an agent's pane on a Mac (outside herdr macOS asks first)" >&2; exit 1
+    fi
+    case "$place" in
+      *'*'*) found=$(compgen -G "$place" 2>/dev/null || true)
+             [ -n "$found" ] && [ "$(printf '%s\n' "$found" | wc -l | tr -d ' ')" = 1 ] || { echo "$what: $place is not one folder here" >&2; exit 1; }
+             place="$found" ;;
+    esac
+    printf '%s\n' "$place" ;;
+  project)
+    sub="${1:-}"; shift || true
+    # Saving a project needs only the vault. Load the Hub endpoint only when starting a lead.
+    start=0
+    for arg in "$@"; do case "$arg" in --cwd|--cwd=*) start=1 ;; esac; done
+    case "$sub" in
+      open) [ "$start" = 1 ] || exec /usr/bin/env python3 -I "$LIB/project.py" open "$@" ;;
+      --help|-h) exec /usr/bin/env python3 -I "$LIB/project.py" open --help ;;
+      *) echo "usage: dure project open --help" >&2; exit 2 ;;
+    esac
+    # shellcheck disable=SC1091
+    source "$LIB/env.sh"
+    if [ "$DURE_LISTEN" = tailscale ]; then DURE_ENDPOINT="tcp:127.0.0.1:$DURE_PORT"; else DURE_ENDPOINT="unix:$DURE_RUN/hub.sock"; fi
+    export DURE_ENDPOINT DURE_NO_TOKEN=1 DURE_WEB_HOST=localhost DURE_VAULT DURE_HOME
+    exec "$DURE_PYTHON" -I "$LIB/project.py" open "$@" ;;
+  agent)
+    # the agent registry (_dure/agents.md): the Hub reads it and names the agents; rename and add
+    # write it in the vault (dure vault save) first. Who asks is this pane's agent, as for the notices
+    sub="${1:-}"; shift || true
+    case "$sub" in list|apply|rename|add|open|change-kind|rest|wake) ;; *) echo "usage: dure agent list | apply [CODE...] | rename OLD NEW [--title T] | add SYMBOL --pc PC --kind claude|codex|omp|agy --does D [--title T] [--number N] --dept DEPT | open --help | change-kind --help | rest [CODE] | rest CODE --session ID --cwd DIR | wake CODE" >&2; exit 2 ;; esac
+    # shellcheck disable=SC1091
+    source "$LIB/env.sh"
+    if [ "$DURE_LISTEN" = tailscale ]; then DURE_ENDPOINT="tcp:127.0.0.1:$DURE_PORT"; DURE_LOCAL_ENDPOINT="$DURE_ENDPOINT"
+    else DURE_ENDPOINT="unix:$DURE_RUN/hub.sock"; DURE_LOCAL_ENDPOINT="unix:$DURE_RUN/web.sock"; fi
+    export DURE_ENDPOINT DURE_LOCAL_ENDPOINT DURE_OVIS_TOKEN DURE_LOCAL_WEB_HOST="$DURE_WEB_HOST" DURE_PC_NAME="$DURE_PC"
+    export DURE_NO_TOKEN=1 DURE_WEB_HOST=localhost DURE_VAULT DURE_HOME
+    exec "$DURE_PYTHON" -I "$LIB/agent.py" "agent-$sub" "$@" ;;
+  versions) exec "$LIB/deploy" --versions ;;
+  deploy) exec "$LIB/deploy" "$@" ;;
+  rollback) exec "$LIB/deploy" --rollback "$@" ;;
+  server-restart) exec "$LIB/update.sh" restart ;;
+  here) exec "$LIB/update.sh" "$@" ;;
+  up) exec "$LIB/up.sh" "$@" ;;
+  install) exec "$DURE_HOME/install.sh" "$@" ;;
+  pc) [ "${1:-}" = add ] || { echo "dure pc: add PC [--apply]" >&2; exit 2; }; shift; exec "$LIB/pc-add" "$@" ;;
+  init) exec "$LIB/init" "$@" ;;
+  check-repo) exec "$LIB/check-repo" "$@" ;;
+  vault|skills|memory-map)
+    # the vault tools: in this clone's tools/, else still in the vault's _dure/tools. They take
+    # the vault from DURE_VAULT (where ~/.config/dure/vault says; lib/env.sh) and this clone from DURE_HOME
+    DURE_VAULT="${DURE_VAULT:-${VAULT:-$(cat "$HOME/.config/dure/vault" 2>/dev/null || true)}}"
+    if [ "$cmd" = skills ] && [ "${1:-}" = map ]; then
+      VAULT="$DURE_VAULT" exec /usr/bin/env python3 -I "$DURE_HOME/tools/skill-link/skill-link" "$@"
+    fi
+    [ -n "$DURE_VAULT" ] || { echo "dure $cmd: no ~/.config/dure/vault (where the vault is): dure init writes it on the first PC, dure pc add on the others" >&2; exit 2; }
+    export DURE_VAULT
+    if [ "$cmd" = vault ] && [ "${1:-}" = check ]; then
+      shift
+      case "${1:-}" in
+        -h|--help) echo 'dure vault check [파일…]
+명부와 스킬 목록을 점검합니다. 더 볼 파일은 볼트 기준 경로나 절대 경로로 적어 주세요.
+파일을 고치지 않습니다. 잘못이 있으면 종료 코드는 1입니다.'; exit 0 ;;
+      esac
+      source "$LIB/env.sh"
+      check="$DURE_CURRENT/scripts/dure-vault-check.ts"
+      [ -f "$check" ] || { echo '현재 Ovis에 볼트 점검 도구가 없습니다.' >&2; exit 2; }
+      DURE_VAULT_MAP="${DURE_VAULT_MAP:-}" exec "$BUN_DIR/bun" "$check" "$@"
+    fi
+    case "$cmd" in
+      vault) name=vault-git; file=vault-git ;;
+      memory-map) name=memory-map; file=memory_map.py ;;
+      *) [ "${1:-}" = link ] || { echo "dure skills: link [--apply] | map [--scope S] [--dept DEPT] [--full]" >&2; exit 2; }; shift; name=skill-link; file=skill-link ;;
+    esac
+    tool="$DURE_HOME/tools/$name/$file"; [ -e "$tool" ] || tool="$DURE_VAULT/_dure/tools/$name/$file"
+    [ -e "$tool" ] || { echo "dure $cmd: no $DURE_HOME/tools/$name/$file nor $tool (is the vault at $DURE_VAULT?)" >&2; exit 2; }
+    case "$file" in *.py) exec /usr/bin/env python3 -I "$tool" "$@" ;; *) VAULT="$DURE_VAULT" exec "$tool" "$@" ;; esac ;;
+  help|-h|--help) awk 'NR > 1 && /^# The agent commands/ { exit } NR > 1' "$(readlink -f "$0")" ;;
+  *)
+    # Built-in commands take precedence over explicitly invoked personal commands.
+    if [[ "$cmd" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
+      DURE_VAULT="${DURE_VAULT:-${VAULT:-$(cat "$HOME/.config/dure/vault" 2>/dev/null || true)}}"
+      tool="$DURE_VAULT/_dure/personal/commands/$cmd"
+      if [ -n "$DURE_VAULT" ] && [ -f "$tool" ] && [ -x "$tool" ]; then
+        export DURE_VAULT
+        exec "$tool" "$@"
+      fi
+    fi
+    echo "dure: no command $cmd (dure help)" >&2; exit 2 ;;
+esac

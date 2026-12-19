@@ -1,0 +1,114 @@
+"""Copy this PC's pinned rules and formats. Never save a generated copy to the shared vault."""
+import contextlib, fcntl, os, re, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+
+def git(folder, *args):
+    return subprocess.check_output(['git', '-C', str(folder), *args])
+
+
+def snapshot(repo, rev):
+    if not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', rev):
+        raise ValueError('REVISION 확인 필요')
+    if subprocess.call(['git', '-C', str(repo), 'cat-file', '-e', rev + '^{commit}'], stderr=subprocess.DEVNULL):
+        raise ValueError(f'판 {rev[:8]} 없음')
+    files = {'.gitignore': b'*\n', 'REVISION': (rev + '\n').encode()}
+    for group in ('rules', 'formats'):
+        rows = git(repo, 'ls-tree', '-rz', rev, '--', 'core/' + group).split(b'\0')
+        if not rows[0]:
+            raise ValueError(f'{rev[:8]}에 core/{group} 없음')
+        for row in rows[:-1]:
+            meta, raw = row.split(b'\t', 1)
+            mode, kind, blob = meta.split()
+            if mode not in (b'100644', b'100755') or kind != b'blob':
+                raise ValueError(f'일반 파일만 복사할 수 있음 · {os.fsdecode(raw)}')
+            files[os.fsdecode(raw)[5:]] = git(repo, 'cat-file', 'blob', blob)
+    return files
+
+
+def finder_metadata(path):
+    return path.name == '.DS_Store' and not path.is_symlink() and path.is_file()
+
+
+def verify(dest, files):
+    expected = set(files)
+    for name in files:
+        expected.update(str(p) for p in Path(name).parents if p != Path('.'))
+    actual = set()
+    for path in dest.rglob('*'):
+        name = str(path.relative_to(dest))
+        if name not in expected and finder_metadata(path):
+            continue
+        if path.is_symlink() or name not in expected or (name in files and
+                (not path.is_file() or path.read_bytes() != files[name])):
+            raise ValueError(f'사본에 다른 내용이 있어 그대로 둠 · {name}')
+        actual.add(name)
+    if actual != expected:
+        raise ValueError('사본에서 빠진 파일이 있어 그대로 둠 · ' + sorted(expected - actual)[0])
+
+
+@contextlib.contextmanager
+def locked(parent):
+    fd = os.open(parent, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def sync(repo, vault, apply):
+    parent = vault / '_dure'
+    dest = parent / 'core'
+    if parent.is_symlink() or dest.is_symlink():
+        raise ValueError('연결된 폴더에는 복사할 수 없음')
+    if not (parent / 'personal').is_dir() and not dest.exists():
+        return
+    if git(vault, 'ls-files', '-z', '--', '_dure/core'):
+        raise ValueError('볼트가 추적하는 본체 사본은 덮어쓸 수 없음')
+    rev = git(repo, 'rev-parse', 'HEAD').strip().decode()
+    with locked(parent):
+        previous = {}
+        if dest.exists() and any(not finder_metadata(p) for p in dest.iterdir()):
+            marker = dest / 'REVISION'
+            if marker.is_symlink() or not marker.is_file():
+                raise ValueError('판 표시가 없는 사본은 그대로 둠')
+            old = marker.read_text(encoding='ascii').strip()
+            previous = snapshot(repo, old)
+            verify(dest, previous)
+            if old == rev:
+                print('ok       _dure/core ' + rev[:8])
+                return
+        wanted = snapshot(repo, rev)
+        if apply:
+            tmp = Path(tempfile.mkdtemp(dir=str(parent), prefix='.core-'))
+            stage, backup = tmp / 'new', tmp / 'old'
+            try:
+                for name, body in wanted.items():
+                    path = stage / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(body)
+                if dest.exists():
+                    dest.rename(backup)
+                try:
+                    if backup.exists():
+                        verify(backup, previous)
+                    stage.rename(dest)
+                except (OSError, ValueError):
+                    if backup.exists() and not dest.exists():
+                        backup.rename(dest)
+                    raise
+                if backup.exists():
+                    shutil.rmtree(backup)
+            finally:
+                # A concurrent edit that also prevents restoration must survive.
+                if not backup.exists():
+                    shutil.rmtree(tmp)
+        print(('apply    ' if apply else 'diff     ') + '_dure/core ' + rev[:8])
+
+
+if __name__ == '__main__':
+    try:
+        sync(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3] == 'apply')
+    except (OSError, ValueError, subprocess.CalledProcessError) as e:
+        sys.exit(f'_dure/core · {e}')

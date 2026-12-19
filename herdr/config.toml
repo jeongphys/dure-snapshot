@@ -1,0 +1,21 @@
+onboarding = false
+# herdr config, copied by install.sh.
+# Same on every host. herdr rewrites this file itself (settings changes), so install.sh shows a diff first.
+[update]
+# Binary pinned (v0.9.3): no background version check. Agent-detection manifests still update.
+version_check = false
+manifest_check = true
+
+[server]
+# Wide headless screen so screen reads (e.g. RC URL, 'esc to interrupt') don't wrap.
+headless_cols = 200
+headless_rows = 50
+
+[session]
+# Never auto-relaunch agents after a server restart (would drop flags and break RC).
+resume_agents_on_restore = false
+
+[theme]
+# light herdr UI (the TUI's own chrome). The colours programs in panes
+# are told (OSC 10/11) come from the last herdr TUI client instead: dure's lib/herdr-colors.py.
+name = "catppuccin-latte"

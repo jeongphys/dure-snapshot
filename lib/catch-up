@@ -1,0 +1,49 @@
+#!/bin/bash
+# catch-up - a member that sleeps (its note's sleeps: true; a laptop) takes up the hub's dure revision when it is back
+# The hub's deploy passed it by while it slept (lib/deploy). up.sh starts this, detached, at login
+# and every 5 minutes. Through its hub.sock, which the hub's tunnel puts here once this PC answers, it asks the hub which
+# revision it runs; another one is deployed here (`dure here deploy`), unless the hub is running a deploy right then. A revision whose deploy failed is tried again
+# after an hour. With the same revision it follows the organization the Hub's last switch went to (`dure org follow`, only
+# when no agent is at work and no Claude runs outside herdr). Nothing happens without hub.sock.
+# A member that does not sleep does this only when the hub's last deploy or rollback passed it by by name (lib/deploy
+# --skip, kept in that run's record): a server that did not answer then takes up the hub's revision once it answers.
+set -uo pipefail
+umask 077
+# shellcheck disable=SC1091
+. "${DURE_HOME:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd -P)}/lib/env.sh" || exit 1
+sleeps=${DURE_SLEEPS:-0}
+sock="$DURE_RUN/hub.sock"
+[ -S "$sock" ] || exit 0
+# one at a time: a lock directory, taken back when a killed run left it over an hour ago (a deploy is minutes)
+LOCK="$DURE_RUN/catch-up.lock.d"
+[ -z "$(find "$LOCK" -maxdepth 0 -mmin +60 2>/dev/null)" ] || rmdir "$LOCK" 2>/dev/null || true
+mkdir "$LOCK" 2>/dev/null || exit 0
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+hub=$(curl -s --max-time 15 --unix-socket "$sock" -H 'Host: localhost' http://localhost/api/workspace/dure/versions \
+  | "$DURE_PYTHON" -I -c 'import json, sys
+try: print(json.load(sys.stdin).get("dure") or "")
+except Exception: pass')
+printf '%s' "$hub" | grep -qE '^[0-9a-f]{7,40}$' || exit 0
+# a deploy or rollback the hub is running moves its attached PCs first and itself last, so until it ends the revision
+# the hub runs is not the one it is putting in place: wait for the next run to avoid reverting to the hub's previous revision. A hub without the answer reads as not running one.
+# Read as one line: the last run's state, then the PCs it passed by by name
+last=$(curl -s --max-time 15 --unix-socket "$sock" -H 'Host: localhost' http://localhost/api/workspace/dure/deploy \
+  | "$DURE_PYTHON" -I -c 'import json, sys
+try:
+    r = (json.load(sys.stdin) or {}).get("record") or {}
+    skip = r.get("skip") if isinstance(r.get("skip"), list) else []
+    print(" ".join([str(r.get("state") or "-")] + [str(n) for n in skip]))
+except Exception: pass')
+state=${last%% *}
+[ "$state" != running ] || exit 0
+if [ "$sleeps" != 1 ]; then case " $last " in *" $DURE_PC "*) ;; *) exit 0 ;; esac; fi
+here=$(git -C "$DURE_HOME" rev-parse HEAD 2>/dev/null) || exit 0
+# the same revision: then the organization the Hub's last switch went to, when nothing is in the way here (dure org follow)
+# (a member that does not sleep is in every team switch itself)
+case "$here" in "$hub"*) [ "$sleeps" != 1 ] || "$DURE_HOME/bin/dure" org follow; exit 0 ;; esac
+tried="$DURE_STATE/catch-up.tried"
+if [ -f "$tried" ] && [ "$(cut -d' ' -f1 "$tried")" = "$hub" ] && [ -n "$(find "$tried" -mmin -60 2>/dev/null)" ]; then exit 0; fi
+printf '%s %s\n' "$hub" "$(date +%Y-%m-%dT%H:%M:%S)" > "$tried"
+echo "[$(date +%Y-%m-%dT%H:%M:%S)] catch-up: the hub runs dure $hub, this PC $(git -C "$DURE_HOME" rev-parse --short=7 HEAD): deploying it here"
+if "$DURE_HOME/bin/dure" here deploy "$hub"; then rm -f "$tried"
+else echo "[$(date +%Y-%m-%dT%H:%M:%S)] catch-up: the deploy of $hub failed; tried again in an hour"; fi
